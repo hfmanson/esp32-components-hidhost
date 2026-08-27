@@ -11,6 +11,8 @@
 #include "bsp/input.h"
 #include "bsp/power.h"
 
+#include "hid_gamepad.h"
+
 static const char *TAG = "hid_kbd";
 
 
@@ -300,21 +302,45 @@ static void hid_host_mouse_report_callback(const uint8_t *const data, const int 
     );
 }
 
+/* --- Gamepad --- */
+
+/* A gamepad reports no boot protocol, so everything about it has to come out of its report
+ * descriptor. badgeteam/hid-host reads that descriptor and says where the axes, the hat switch and
+ * the buttons sit; this file holds the USB handle and feeds it the reports. */
+static hid_gamepad_t       gamepad;
+static hid_gamepad_state_t gamepad_state;
+
 /**
  * @brief USB HID Host Generic Interface report callback handler
  *
- * 'generic' means anything else than mouse or keyboard
+ * 'generic' means anything else than a boot keyboard or a boot mouse, which is what every gamepad
+ * is. A report that is not for the gamepad we opened leaves the last state standing.
  *
  * @param[in] data    Pointer to input report data buffer
  * @param[in] length  Length of input report data buffer
  */
 static void hid_host_generic_report_callback(const uint8_t *const data, const int length)
 {
-    hid_print_new_device_report_header(HID_PROTOCOL_NONE);
-    for (int i = 0; i < length; i++) {
-        //printf("%02X", data[i]);
+    if (!hid_gamepad_is_open(&gamepad)) {
+        return;
     }
-    //putchar('\r');
+
+    hid_gamepad_decode(&gamepad, data, length, &gamepad_state);
+}
+
+bool hidhost_gamepad_connected(void)
+{
+    return hid_gamepad_is_open(&gamepad);
+}
+
+bool hidhost_gamepad_get_state(hid_gamepad_state_t *state)
+{
+    if (!hid_gamepad_is_open(&gamepad)) {
+        return false;
+    }
+
+    *state = gamepad_state;
+    return true;
 }
 
 
@@ -356,6 +382,12 @@ void hid_host_interface_callback(hid_host_device_handle_t hid_device_handle,
     case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
         ESP_LOGI(TAG, "HID Device, protocol '%s' DISCONNECTED",
                  hid_proto_name_str[dev_params.proto]);
+        /* A direction that was held when the pad was pulled out is never released by a report, so
+         * clear the state here rather than leaving the caller walking into a wall. */
+        if (HID_SUBCLASS_BOOT_INTERFACE != dev_params.sub_class) {
+            hid_gamepad_close(&gamepad);
+            memset(&gamepad_state, 0, sizeof(gamepad_state));
+        }
         ESP_ERROR_CHECK(hid_host_device_close(hid_device_handle));
         break;
     case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
@@ -394,16 +426,48 @@ void hid_host_device_event(hid_host_device_handle_t hid_device_handle,
             .callback_arg = NULL
         };
 
-        if (dev_params.proto != HID_PROTOCOL_NONE) {
-            ESP_ERROR_CHECK(hid_host_device_open(hid_device_handle, &dev_config));
-            if (HID_SUBCLASS_BOOT_INTERFACE == dev_params.sub_class) {
-                ESP_ERROR_CHECK(hid_class_request_set_protocol(hid_device_handle, HID_REPORT_PROTOCOL_BOOT));
-                if (HID_PROTOCOL_KEYBOARD == dev_params.proto) {
-                    ESP_ERROR_CHECK(hid_class_request_set_idle(hid_device_handle, 0, 0));
-                }
+        ESP_ERROR_CHECK(hid_host_device_open(hid_device_handle, &dev_config));
+        if (HID_SUBCLASS_BOOT_INTERFACE == dev_params.sub_class) {
+            ESP_ERROR_CHECK(hid_class_request_set_protocol(hid_device_handle, HID_REPORT_PROTOCOL_BOOT));
+            if (HID_PROTOCOL_KEYBOARD == dev_params.proto) {
+                ESP_ERROR_CHECK(hid_class_request_set_idle(hid_device_handle, 0, 0));
             }
-            ESP_ERROR_CHECK(hid_host_device_start(hid_device_handle));
+        } else {
+            /* No boot protocol, so this may be a gamepad. Its report descriptor is the only thing
+             * that says what it sends, and hid_gamepad_open() refuses anything without absolute
+             * axes or a hat switch, which is what keeps a mouse from being taken for a pad. */
+            hid_host_dev_info_t info = { 0 };
+            ESP_ERROR_CHECK(hid_host_get_device_info(hid_device_handle, &info));
+
+            size_t         desc_len = 0;
+            const uint8_t *desc     = hid_host_get_report_descriptor(hid_device_handle, &desc_len);
+
+            if (desc != NULL && hid_gamepad_open(&gamepad, desc, desc_len, info.VID, info.PID)) {
+                memset(&gamepad_state, 0, sizeof(gamepad_state));
+                ESP_LOGI(TAG, "Gamepad %04X:%04X opened, %u buttons",
+                         info.VID, info.PID, (unsigned)gamepad.layout.button_count);
+
+                /* Some pads enumerate, hand out a descriptor and then say nothing at all until the
+                 * host asks them to start reporting. hid-host knows which ones and what to send;
+                 * sending it is ours to do, since we are the side holding the USB handle. */
+                const hid_gamepad_quirk_t *quirk = gamepad.quirk;
+                if (quirk != NULL && quirk->enable_report != NULL) {
+                    uint8_t enable[8]  = { 0 };
+                    size_t  enable_len = quirk->enable_report_length;
+                    if (enable_len > sizeof(enable)) {
+                        enable_len = sizeof(enable);
+                    }
+                    memcpy(enable, quirk->enable_report, enable_len);
+                    ESP_LOGI(TAG, "%s needs a nudge before it reports, sending it", quirk->name);
+                    ESP_ERROR_CHECK(hid_class_request_set_report(hid_device_handle, HID_REPORT_TYPE_FEATURE,
+                                                                 quirk->enable_report_id, enable, enable_len));
+                }
+            } else {
+                ESP_LOGI(TAG, "Device %04X:%04X is not a gamepad, its reports are ignored",
+                         info.VID, info.PID);
+            }
         }
+        ESP_ERROR_CHECK(hid_host_device_start(hid_device_handle));
         break;
     default:
         break;

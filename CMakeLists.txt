@@ -1,5 +1,5 @@
 idf_component_register(
     SRCS "src/hidhost.c"
     INCLUDE_DIRS "include"
-    REQUIRES usb badge-bsp
+    REQUIRES usb badge-bsp hid-host
 )
